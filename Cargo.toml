@@ -1,0 +1,18 @@
+[package]
+name = "priston-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Launcher y orquestador en Rust para Priston Tale (Offline + Invitar Amigos + SQLite)"
+
+[dependencies]
+eframe = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
