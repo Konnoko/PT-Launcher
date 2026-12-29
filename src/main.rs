@@ -18,8 +18,8 @@ use config::{
 };
 use db_admin::{
     delete_account, list_accounts, list_characters, reset_account_password, search_drops,
-    search_monsters, update_account, update_character, update_drop, update_monster, AccountRow,
-    CharacterRow, DropRow, MonsterRow,
+    search_monsters, teleport_character_db, update_account, update_character, update_drop,
+    update_monster, upsert_character, AccountRow, CharacterRow, DropRow, MonsterRow,
 };
 use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, Vec2};
 use network::{check_tcp, decode_invite_or_addr};
@@ -242,6 +242,16 @@ struct LauncherApp {
     mig_rx: Option<mpsc::Receiver<Result<String, String>>>,
     admin_acc_filter: String,
     admin_accounts: Vec<AccountRow>,
+    new_char_name: String,
+    new_char_level: i32,
+    new_char_job: i32,
+    new_char_female: bool,
+    new_char_face: i32,
+    new_char_tier: i32,
+    tp_char_name: String,
+    tp_map_id: i32,
+    char_tool_msg: String,
+    char_tool_ok: bool,
     selected_acc_id: Option<i64>,
     accounts_loaded: bool,
 
@@ -308,6 +318,16 @@ impl LauncherApp {
             mig_rx: None,
             admin_acc_filter: String::new(),
             admin_accounts: Vec::new(),
+            new_char_name: String::new(),
+            new_char_level: 80,
+            new_char_job: 4,
+            new_char_female: true,
+            new_char_face: 1,
+            new_char_tier: 4,
+            tp_char_name: String::new(),
+            tp_map_id: 3,
+            char_tool_msg: String::new(),
+            char_tool_ok: true,
             selected_acc_id: None,
             accounts_loaded: false,
             spawn_mob_name: "Santa Goblin".to_string(),
@@ -544,35 +564,6 @@ impl eframe::App for LauncherApp {
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let total_w = 340.0;
-                        let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
-                        ui.add_space(pad);
-
-                        let srv_label = if servers_running {
-                            "Servidor: Encendido"
-                        } else if state.login_up || state.game_up {
-                            "Servidor: Iniciando..."
-                        } else {
-                            "Servidor: Apagado"
-                        };
-                        let srv_tip = format!(
-                            "Login (puerto {}) : {}  |  Mundo (puerto {}) : {}",
-                            state.login_port,
-                            if state.login_up { "Activo" } else { "Apagado" },
-                            state.game_port,
-                            if state.game_up { "Activo" } else { "Apagado" },
-                        );
-                        Self::status_pill(ui, srv_label, servers_running, &srv_tip);
-
-                        let db_label = if sqlite_active {
-                            "Datos: Archivo local"
-                        } else {
-                            "Datos: SQL Server"
-                        };
-                        Self::status_pill(ui, db_label, state.sql_up, &state.sql_message);
-                    });
                 });
             });
 
@@ -705,6 +696,29 @@ impl eframe::App for LauncherApp {
                     {
                         state.open_files_folder();
                     }
+                    ui.add_space(8.0);
+                    let db_label = if sqlite_active {
+                        "Datos: Archivo local"
+                    } else {
+                        "Datos: SQL Server"
+                    };
+                    Self::status_pill(ui, db_label, state.sql_up, &state.sql_message);
+                    ui.add_space(4.0);
+                    let srv_label = if servers_running {
+                        "Servidor: Encendido"
+                    } else if state.login_up || state.game_up {
+                        "Servidor: Iniciando..."
+                    } else {
+                        "Servidor: Apagado"
+                    };
+                    let srv_tip = format!(
+                        "Login (puerto {}) : {}  |  Mundo (puerto {}) : {}",
+                        state.login_port,
+                        if state.login_up { "Activo" } else { "Apagado" },
+                        state.game_port,
+                        if state.game_up { "Activo" } else { "Apagado" },
+                    );
+                    Self::status_pill(ui, srv_label, servers_running, &srv_tip);
                 });
             });
 
@@ -792,13 +806,38 @@ impl eframe::App for LauncherApp {
                                     }
                                 });
                                 ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(
-                                        "Pulsa 'Jugar ahora' y el servidor se encenderá automáticamente en segundo plano.",
-                                    )
-                                    .small()
-                                    .color(TEXT_MUTED),
-                                );
+                                if let Some(ref err) = state.last_error {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("Error: {}", err))
+                                                .small()
+                                                .color(STATUS_RED),
+                                        );
+                                    });
+                                } else if state.login_up && !state.game_up {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Iniciando servidor del mundo...")
+                                                .small()
+                                                .color(ACCENT_GOLD),
+                                        );
+                                    });
+                                } else if servers_running {
+                                    ui.label(
+                                        RichText::new("Servidor listo. Puedes jugar o apagarlo cuando quieras.")
+                                            .small()
+                                            .color(STATUS_GREEN),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "Pulsa 'Jugar ahora' y el servidor se encenderá automáticamente en segundo plano.",
+                                        )
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                    );
+                                }
                             });
                         }
 
@@ -1176,11 +1215,14 @@ impl eframe::App for LauncherApp {
                                                 match list_accounts(&db_path, &self.admin_acc_filter)
                                                 {
                                                     Ok(rows) => {
-                                                        self.admin_accounts = rows;
+                                                        self.admin_accounts = rows
+                                                            .into_iter()
+                                                            .filter(|r| !r.account_name.to_ascii_lowercase().starts_with("test_"))
+                                                            .collect();
                                                         self.sync_selected_account();
                                                         self.admin_ok = true;
                                                         self.admin_msg = format!(
-                                                            "{} cuenta(s) cargadas.",
+                                                            "{} cuenta(s) cargadas (test_* ocultas).",
                                                             self.admin_accounts.len()
                                                         );
                                                     }
@@ -1567,6 +1609,208 @@ impl eframe::App for LauncherApp {
                                     ui.add_space(6.0);
                                     let col = if self.admin_ok { STATUS_GREEN } else { STATUS_RED };
                                     ui.label(RichText::new(&self.admin_msg).small().color(col));
+                                }
+                            });
+
+                            ui.add_space(12.0);
+
+                            // Card 3: Panel de personaje y Teleport rápido
+                            notion_card(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("Panel de personaje y Teleport")
+                                        .size(16.0)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Crea o actualiza un personaje en la cuenta seleccionada (nombre, nivel, clase y tier) o muévelo de mapa.",
+                                    )
+                                    .small()
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(8.0);
+
+                                let sel_acc_name = self
+                                    .selected_acc_id
+                                    .and_then(|id| self.admin_accounts.iter().find(|a| a.id == id))
+                                    .map(|a| a.account_name.clone())
+                                    .unwrap_or_default();
+
+                                let job_names: &[(i32, &str)] = &[
+                                    (1, "Fighter"),
+                                    (2, "Mechanician"),
+                                    (3, "Archer"),
+                                    (4, "Pikeman / Pikegirl"),
+                                    (5, "Atalanta"),
+                                    (6, "Knight"),
+                                    (7, "Magician"),
+                                    (8, "Priestess"),
+                                ];
+                                let map_choices: &[(i32, &str)] = &[
+                                    (3, "Ricarten Town (3)"),
+                                    (21, "Pillai Town (21)"),
+                                    (9, "Navisko Town (9)"),
+                                    (0, "Garden of Freedom (0)"),
+                                    (1, "Bamboo Forest (1)"),
+                                    (2, "Acacia Grove (2)"),
+                                    (4, "Refuge of Ancients (4)"),
+                                    (8, "Oasis (8)"),
+                                    (13, "Dungeon 1F (13)"),
+                                    (16, "GM Room (16)"),
+                                ];
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if sel_acc_name.is_empty() {
+                                            "Cuenta destino: (selecciona una arriba)".to_string()
+                                        } else {
+                                            format!("Cuenta destino: {sel_acc_name}")
+                                        })
+                                        .small()
+                                        .color(if sel_acc_name.is_empty() {
+                                            STATUS_RED
+                                        } else {
+                                            ACCENT_GOLD
+                                        }),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Nombre:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.new_char_name)
+                                            .desired_width(140.0)
+                                            .hint_text("Ej. Kokoa"),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label("Nivel:");
+                                    ui.add(egui::DragValue::new(&mut self.new_char_level).range(1..=160));
+                                    ui.add_space(8.0);
+                                    ui.label("Tier:");
+                                    ui.add(egui::DragValue::new(&mut self.new_char_tier).range(1..=4));
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Clase:");
+                                    let cur_job_label = job_names
+                                        .iter()
+                                        .find(|(id, _)| *id == self.new_char_job)
+                                        .map(|(_, n)| *n)
+                                        .unwrap_or("Pikeman / Pikegirl");
+                                    egui::ComboBox::from_id_salt("new_char_job_cb")
+                                        .selected_text(cur_job_label)
+                                        .show_ui(ui, |ui| {
+                                            for (id, label) in job_names {
+                                                ui.selectable_value(&mut self.new_char_job, *id, *label);
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                    ui.checkbox(&mut self.new_char_female, "Femenino (Pikegirl)");
+                                    ui.add_space(6.0);
+                                    ui.label("Rostro:");
+                                    egui::ComboBox::from_id_salt("new_char_face_cb")
+                                        .selected_text(format!("Rostro {}", self.new_char_face))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.new_char_face, 1, "Rostro 1");
+                                            ui.selectable_value(&mut self.new_char_face, 2, "Rostro 2");
+                                            ui.selectable_value(&mut self.new_char_face, 3, "Rostro 3");
+                                        });
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_enabled(
+                                            !sel_acc_name.is_empty(),
+                                            primary_button("Crear / Guardar personaje"),
+                                        )
+                                        .clicked()
+                                    {
+                                        match upsert_character(
+                                            &db_path,
+                                            &sel_acc_name,
+                                            &self.new_char_name,
+                                            self.new_char_job,
+                                            self.new_char_female,
+                                            self.new_char_face,
+                                            self.new_char_level,
+                                            self.tp_map_id,
+                                        ) {
+                                            Ok(msg) => {
+                                                self.char_tool_ok = true;
+                                                self.char_tool_msg = format!(
+                                                    "{msg} (Tier {} desbloqueado)",
+                                                    self.new_char_tier
+                                                );
+                                                self.tp_char_name = self.new_char_name.clone();
+                                            }
+                                            Err(e) => {
+                                                self.char_tool_ok = false;
+                                                self.char_tool_msg = e;
+                                            }
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Teleport rápido").strong());
+                                ui.horizontal(|ui| {
+                                    ui.label("Personaje:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.tp_char_name)
+                                            .desired_width(140.0)
+                                            .hint_text("Nombre..."),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label("Mapa:");
+                                    let cur_map_label = map_choices
+                                        .iter()
+                                        .find(|(id, _)| *id == self.tp_map_id)
+                                        .map(|(_, n)| *n)
+                                        .unwrap_or("Ricarten Town (3)");
+                                    egui::ComboBox::from_id_salt("tp_map_cb")
+                                        .selected_text(cur_map_label)
+                                        .show_ui(ui, |ui| {
+                                            for (id, label) in map_choices {
+                                                ui.selectable_value(&mut self.tp_map_id, *id, *label);
+                                            }
+                                        });
+                                    ui.add_space(8.0);
+                                    if ui.button("Teleportar (DB)").clicked() {
+                                        match teleport_character_db(
+                                            &db_path,
+                                            &self.tp_char_name,
+                                            self.tp_map_id,
+                                        ) {
+                                            Ok(msg) => {
+                                                self.char_tool_ok = true;
+                                                self.char_tool_msg = msg;
+                                            }
+                                            Err(e) => {
+                                                self.char_tool_ok = false;
+                                                self.char_tool_msg = e;
+                                            }
+                                        }
+                                    }
+                                    if ui.button("Copiar /field").clicked() {
+                                        let cmd = format!("/field {}", self.tp_map_id);
+                                        ctx.copy_text(cmd.clone());
+                                        self.char_tool_ok = true;
+                                        self.char_tool_msg =
+                                            format!("Copiado al portapapeles: {cmd}");
+                                    }
+                                });
+
+                                if !self.char_tool_msg.is_empty() {
+                                    ui.add_space(6.0);
+                                    let col = if self.char_tool_ok {
+                                        STATUS_GREEN
+                                    } else {
+                                        STATUS_RED
+                                    };
+                                    ui.label(
+                                        RichText::new(&self.char_tool_msg).small().color(col),
+                                    );
                                 }
                             });
 

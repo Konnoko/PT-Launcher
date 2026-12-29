@@ -98,6 +98,7 @@ pub fn list_accounts(db_path: &Path, filter: &str) -> Result<Vec<AccountRow>, St
              IFNULL(\"Coins\", 0), IFNULL(\"BanStatus\", 0) \
              FROM \"UserInfo\" \
              WHERE \"AccountName\" LIKE ?1 COLLATE NOCASE \
+             AND LOWER(\"AccountName\") NOT LIKE 'test\\_%' ESCAPE '\\' \
              ORDER BY \"ID\" DESC LIMIT 80",
         )
         .map_err(|e| format!("Error consultando UserInfo: {e}"))?;
@@ -403,4 +404,180 @@ pub fn update_drop(
     )
     .map_err(|e| format!("Error actualizando drop: {e}"))?;
     Ok(())
+}
+
+/// Crea o actualiza un registro de personaje en `CharacterInfo` y genera/parchea su archivo `.chr`.
+pub fn upsert_character(
+    db_path: &Path,
+    account_name: &str,
+    char_name: &str,
+    job_code: i32,
+    is_female: bool,
+    face_index: i32,
+    level: i32,
+    last_stage: i32,
+) -> Result<String, String> {
+    let acc = account_name.trim();
+    let name = char_name.trim();
+    if acc.is_empty() {
+        return Err("Selecciona una cuenta primero.".to_string());
+    }
+    if name.len() < 2 || name.len() > 20 {
+        return Err("El nombre del personaje debe tener entre 2 y 20 caracteres.".to_string());
+    }
+    let lvl = level.clamp(1, 160);
+    let face = face_index.clamp(1, 3);
+    let conn = open_db(db_path)?;
+
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT \"ID\" FROM \"CharacterInfo\" WHERE LOWER(\"Name\") = LOWER(?1) LIMIT 1",
+            params![name],
+            |r| r.get(0),
+        )
+        .ok();
+
+    if let Some(id) = exists {
+        conn.execute(
+            "UPDATE \"CharacterInfo\" SET \"AccountName\"=?1, \"Level\"=?2, \"JobCode\"=?3, \"LastStage\"=?4 WHERE \"ID\"=?5",
+            params![acc, lvl, job_code, last_stage, id],
+        )
+        .map_err(|e| format!("Error actualizando personaje: {e}"))?;
+    } else {
+        conn.execute(
+            "INSERT INTO \"CharacterInfo\" \
+             (\"AccountName\",\"Name\",\"OldHead\",\"Level\",\"Experience\",\"Gold\",\"JobCode\", \
+              \"ClanID\",\"ClanPermission\",\"ClanLeaveDate\",\"LastSeenDate\",\"BlessCastleScore\", \
+              \"FSP\",\"LastStage\",\"IsOnline\",\"Seasonal\",\"GMLevel\",\"Banned\",\"Title\",\"DialogSkin\",\"Ranking\") \
+             VALUES (?1,?2,'',?3,0,50000,?4,0,0,0,datetime('now'),0,0,?5,0,0,0,0,0,0,0)",
+            params![acc, name, lvl, job_code, last_stage],
+        )
+        .map_err(|e| format!("Error creando personaje: {e}"))?;
+    }
+
+    // Generar o parchear archivo .chr real en login-server\Data\Character\
+    let chr_status = (|| -> Result<String, String> {
+        let data_dir = db_path
+            .parent()
+            .ok_or_else(|| "Ruta de priston.db inválida.".to_string())?;
+        let server_root = data_dir
+            .parent()
+            .ok_or_else(|| "Ruta de servidor inválida.".to_string())?;
+        let char_dir = server_root.join("login-server").join("Data").join("Character");
+        let dst_chr = char_dir.join(format!("{name}.chr"));
+
+        let mut buf = if dst_chr.exists() {
+            std::fs::read(&dst_chr).map_err(|e| format!("Error leyendo {}: {e}", dst_chr.display()))?
+        } else {
+            let tmpl = std::fs::read_dir(&char_dir)
+                .ok()
+                .and_then(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .find(|p| p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("chr")).unwrap_or(false))
+                })
+                .ok_or_else(|| "No hay ningún archivo .chr plantilla en Data\\Character.".to_string())?;
+            std::fs::read(&tmpl).map_err(|e| format!("Error leyendo plantilla .chr: {e}"))?
+        };
+
+        if buf.len() < 0x0300 {
+            return Err("Archivo .chr plantilla demasiado pequeño.".to_string());
+        }
+
+        let (body, head) = match (job_code, is_female) {
+            (4, true) => (
+                "char\\tmABCD\\fpcd001.ini".to_string(),
+                format!("char\\tmABCD\\Fptfh-D{face:02}.inf"),
+            ),
+            (4, false) => (
+                "char\\tmABCD\\Cc001.ini".to_string(),
+                format!("char\\tmABCD\\Tmh-C{face:02}.inf"),
+            ),
+            (1, _) => (
+                "char\\tmABCD\\Cb001.ini".to_string(),
+                format!("char\\tmABCD\\Tmh-B{face:02}.inf"),
+            ),
+            (2, _) => (
+                "char\\tmABCD\\Ca001.ini".to_string(),
+                format!("char\\tmABCD\\Tmh-A{face:02}.inf"),
+            ),
+            (3, _) => (
+                "char\\tmABCD\\Cd001.ini".to_string(),
+                format!("char\\tmABCD\\Tfh-D{face:02}.inf"),
+            ),
+            (5, _) => (
+                "char\\tmABCD\\Cmb001.ini".to_string(),
+                format!("char\\tmABCD\\Mfh-B{face:02}.inf"),
+            ),
+            (6, _) => (
+                "char\\tmABCD\\Cma001.ini".to_string(),
+                format!("char\\tmABCD\\Mmh-A{face:02}.inf"),
+            ),
+            (7, _) => (
+                "char\\tmABCD\\Cmd001.ini".to_string(),
+                format!("char\\tmABCD\\Mmh-D{face:02}.inf"),
+            ),
+            (8, _) => (
+                "char\\tmABCD\\Cmc001.ini".to_string(),
+                format!("char\\tmABCD\\Mfh-C{face:02}.inf"),
+            ),
+            _ => (
+                "char\\tmABCD\\Cc001.ini".to_string(),
+                format!("char\\tmABCD\\Tmh-C{face:02}.inf"),
+            ),
+        };
+
+        let write_cstr = |b: &mut [u8], off: usize, len: usize, s: &str| {
+            let slice = &mut b[off..off + len];
+            slice.fill(0);
+            let bytes = s.as_bytes();
+            let n = bytes.len().min(len.saturating_sub(1));
+            slice[..n].copy_from_slice(&bytes[..n]);
+        };
+
+        write_cstr(&mut buf, 0x0010, 32, name);
+        write_cstr(&mut buf, 0x0030, 64, &body);
+        write_cstr(&mut buf, 0x0070, 64, &head);
+        write_cstr(&mut buf, 0x02C0, 16, acc);
+        write_cstr(&mut buf, 0x02D0, 16, acc);
+
+        std::fs::write(&dst_chr, &buf)
+            .map_err(|e| format!("Error guardando {}: {e}", dst_chr.display()))?;
+        Ok(format!(".chr guardado ({body} / {head})"))
+    })();
+
+    let suffix = match chr_status {
+        Ok(s) => s,
+        Err(e) => format!("AVISO .chr: {e}"),
+    };
+
+    Ok(format!(
+        "'{name}' en cuenta '{acc}' (Nivel {lvl}, Mapa {last_stage}) — {suffix}"
+    ))
+}
+
+/// Mueve un personaje existente a un mapa específico en `CharacterInfo`.
+pub fn teleport_character_db(
+    db_path: &Path,
+    char_name: &str,
+    map_id: i32,
+) -> Result<String, String> {
+    let name = char_name.trim();
+    if name.is_empty() {
+        return Err("Escribe el nombre del personaje.".to_string());
+    }
+    let conn = open_db(db_path)?;
+    let changed = conn
+        .execute(
+            "UPDATE \"CharacterInfo\" SET \"LastStage\"=?1 WHERE LOWER(\"Name\") = LOWER(?2)",
+            params![map_id, name],
+        )
+        .map_err(|e| format!("Error cambiando mapa: {e}"))?;
+    if changed == 0 {
+        Err(format!("No se encontró el personaje '{name}' en CharacterInfo."))
+    } else {
+        Ok(format!(
+            "Mapa de '{name}' actualizado a ID {map_id}. (Si estás dentro, usa /field {map_id})"
+        ))
+    }
 }
